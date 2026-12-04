@@ -18,8 +18,33 @@ import {
   Info,
   Layers,
   ChevronRight,
-  Database
+  Database,
+  Cpu,
+  CheckCircle2,
+  XCircle
 } from "lucide-react";
+
+type AiEngine = "gemini" | "openai" | "claude" | "local";
+type EngineConnectionStatus = "checking" | "connected" | "missing_key" | "invalid_key" | "error" | "local";
+
+interface EngineVerifyResult {
+  engine: AiEngine;
+  status: EngineConnectionStatus;
+  message: string;
+  source?: "server" | "browser" | "local";
+}
+
+const AI_ENGINES: Array<{
+  id: AiEngine;
+  label: string;
+  tag: string;
+  envHint: string;
+}> = [
+  { id: "gemini", label: "Gemini AI", tag: "預設", envHint: "GEMINI_API_KEY / VITE_GEMINI_API_KEY" },
+  { id: "openai", label: "ChatGPT", tag: "OpenAI", envHint: "OPENAI_API_KEY / VITE_OPENAI_API_KEY" },
+  { id: "claude", label: "Claude", tag: "Anthropic", envHint: "ANTHROPIC_API_KEY / VITE_ANTHROPIC_API_KEY" },
+  { id: "local", label: "本地比對", tag: "免 API", envHint: "" },
+];
 
 // Normalization function to compare string headers
 function normalizeHeader(s: string): string {
@@ -81,6 +106,16 @@ export default function App() {
 
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // AI Engine selection state (Gemini AI by default)
+  const [selectedEngine, setSelectedEngine] = useState<AiEngine>("gemini");
+  const [failedEngine, setFailedEngine] = useState<AiEngine>("gemini");
+  const [engineStatus, setEngineStatus] = useState<EngineVerifyResult>({
+    engine: "gemini",
+    status: "checking",
+    message: "正在驗證 Gemini AI API Key 連線...",
+  });
+  const verifySeqRef = useRef(0);
 
   // Fallback decision states
   const [showFallbackModal, setShowFallbackModal] = useState(false);
@@ -246,38 +281,99 @@ export default function App() {
     reader.readAsArrayBuffer(file);
   };
 
-  // Run Column Alignment Matching via Browser-side Gemini API Client
-  const runClientSideSemanticMapping = async (uploaded: string[], golden: string[]): Promise<boolean> => {
-    const clientApiKey = (import.meta as any).env?.VITE_GEMINI_API_KEY;
-    if (!clientApiKey || clientApiKey.trim() === "" || clientApiKey === "undefined" || clientApiKey === "null") {
-      console.log("[Client AI Match] No client-side VITE_GEMINI_API_KEY configured.");
+  const getEngineLabel = (engine: AiEngine) =>
+    AI_ENGINES.find(e => e.id === engine)?.label || "Gemini AI";
+
+  const isValidClientKey = (val?: string) =>
+    Boolean(
+      val &&
+      val.trim() !== "" &&
+      val !== "undefined" &&
+      val !== "null" &&
+      !val.startsWith("MY_")
+    );
+
+  const parseJsonMappings = (raw: string) => {
+    const cleaned = raw
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    return JSON.parse(cleaned || "{}") as {
+      mappings?: Array<{ target: string; golden: string }>;
+    };
+  };
+
+  // Run Column Alignment Matching via Browser-side AI Client (for static hosting like GitHub Pages)
+  const runClientSideSemanticMapping = async (
+    uploaded: string[],
+    golden: string[],
+    engine: AiEngine
+  ): Promise<boolean> => {
+    const env = (import.meta as any).env || {};
+    const engineLabel = getEngineLabel(engine);
+
+    // Match exact ones first locally to save tokens & latency
+    const mappings: Array<{ target: string; golden: string | null; matchType: "exact" | "ai" | "unmatched" }> = [];
+    const unmatchedTargets: string[] = [];
+
+    for (const target of uploaded) {
+      const normTarget = normalizeHeader(target);
+      const exactMatch = golden.find(g => normalizeHeader(g) === normTarget);
+      if (exactMatch) {
+        mappings.push({ target, golden: exactMatch, matchType: "exact" });
+      } else {
+        unmatchedTargets.push(target);
+      }
+    }
+
+    if (engine === "local") {
+      for (const target of unmatchedTargets) {
+        const normTarget = normalizeHeader(target);
+        let bestMatch: string | null = null;
+        let highestSim = 0;
+
+        for (const g of golden) {
+          const sim = getLevenshteinSimilarity(normTarget, normalizeHeader(g));
+          if (sim > highestSim) {
+            highestSim = sim;
+            bestMatch = g;
+          }
+        }
+
+        if (highestSim >= 0.4 && bestMatch) {
+          mappings.push({ target, golden: bestMatch, matchType: "ai" });
+        } else {
+          mappings.push({ target, golden: null, matchType: "unmatched" });
+        }
+      }
+
+      const newMappings: { [key: string]: string | null } = {};
+      const newSources: { [key: string]: "exact" | "ai" | "unmatched" | "manual" } = {};
+      for (const item of mappings) {
+        newMappings[item.target] = item.golden;
+        newSources[item.target] = item.matchType;
+      }
+      setColumnMappings(newMappings);
+      setMappingSource(newSources);
+      showSuccess(`已完成欄位比對 (本地模糊算法)！共處理 ${uploaded.length} 個欄位。`);
+      return true;
+    }
+
+    const clientApiKey =
+      engine === "openai"
+        ? env.VITE_OPENAI_API_KEY
+        : engine === "claude"
+        ? env.VITE_ANTHROPIC_API_KEY
+        : env.VITE_GEMINI_API_KEY;
+
+    if (!isValidClientKey(clientApiKey)) {
+      console.log(`[Client AI Match] No client-side API key configured for ${engine}.`);
       return false;
     }
 
     try {
-      console.log("[Client AI Match] Found client-side Gemini API Key. Running browser-side matching...");
-      const ai = new GoogleGenAI({
-        apiKey: clientApiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          }
-        }
-      });
-
-      // Match exact ones first locally to save tokens & latency
-      const mappings: Array<{ target: string; golden: string | null; matchType: "exact" | "ai" | "unmatched" }> = [];
-      const unmatchedTargets: string[] = [];
-
-      for (const target of uploaded) {
-        const normTarget = normalizeHeader(target);
-        const exactMatch = golden.find(g => normalizeHeader(g) === normTarget);
-        if (exactMatch) {
-          mappings.push({ target, golden: exactMatch, matchType: "exact" });
-        } else {
-          unmatchedTargets.push(target);
-        }
-      }
+      console.log(`[Client AI Match] Running browser-side matching with ${engineLabel}...`);
 
       if (unmatchedTargets.length > 0) {
         const prompt = `
@@ -294,42 +390,98 @@ Rules:
 3. If an uploaded column has absolutely no relation or representation in the golden columns list, map it to empty string "".
         `.trim();
 
-        const apiCall = ai.models.generateContent({
-          model: "gemini-3.5-flash",
-          contents: prompt,
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                mappings: {
-                  type: Type.ARRAY,
-                  description: "List of matched column pairs",
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      target: { type: Type.STRING, description: "The original unmatched target header" },
-                      golden: { type: Type.STRING, description: "The semantically matched golden header from the golden list, or empty string if no reasonable semantic match exists" }
-                    },
-                    required: ["target", "golden"]
-                  }
-                }
-              },
-              required: ["mappings"]
-            }
-          }
-        });
-
-        // Race client-side call against 30s timeout
         const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Client Gemini API call timed out (30s)")), 30000)
+          setTimeout(() => reject(new Error(`Client ${engineLabel} API call timed out (30s)`)), 30000)
         );
 
-        const response = await Promise.race([apiCall, timeoutPromise]);
-        const resText = response?.text || "{}";
-        const aiResult = JSON.parse(resText) as {
-          mappings?: Array<{ target: string; golden: string }>;
-        };
+        let aiResult: { mappings?: Array<{ target: string; golden: string }> } = {};
+
+        if (engine === "openai") {
+          const apiCall = fetch("https://api.openai.com/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${clientApiKey}`,
+            },
+            body: JSON.stringify({
+              model: env.VITE_OPENAI_MODEL || "gpt-4o-mini",
+              temperature: 0,
+              response_format: { type: "json_object" },
+              messages: [
+                {
+                  role: "system",
+                  content: 'You are an Excel spreadsheet column-matching assistant. Return ONLY a valid JSON object with the exact schema: {"mappings": [{"target": string, "golden": string}]}.'
+                },
+                { role: "user", content: prompt }
+              ]
+            }),
+          }).then(async (res) => {
+            if (!res.ok) throw new Error(`OpenAI API error (${res.status})`);
+            const data = await res.json();
+            return parseJsonMappings(data?.choices?.[0]?.message?.content || "{}");
+          });
+          aiResult = await Promise.race([apiCall, timeoutPromise]);
+        } else if (engine === "claude") {
+          const apiCall = fetch("https://api.anthropic.com/v1/messages", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-api-key": clientApiKey,
+              "anthropic-version": "2023-06-01",
+              "anthropic-dangerous-direct-browser-access": "true",
+            },
+            body: JSON.stringify({
+              model: env.VITE_ANTHROPIC_MODEL || "claude-sonnet-4-20250514",
+              max_tokens: 4096,
+              temperature: 0,
+              system: 'You are an Excel spreadsheet column-matching assistant. Return ONLY a valid JSON object with the exact schema: {"mappings": [{"target": string, "golden": string}]}. Do not output markdown fences or extra text.',
+              messages: [{ role: "user", content: prompt }]
+            }),
+          }).then(async (res) => {
+            if (!res.ok) throw new Error(`Claude API error (${res.status})`);
+            const data = await res.json();
+            return parseJsonMappings(data?.content?.[0]?.text || "{}");
+          });
+          aiResult = await Promise.race([apiCall, timeoutPromise]);
+        } else {
+          const ai = new GoogleGenAI({
+            apiKey: clientApiKey,
+            httpOptions: {
+              headers: {
+                'User-Agent': 'aistudio-build',
+              }
+            }
+          });
+
+          const apiCall = ai.models.generateContent({
+            model: "gemini-3.5-flash",
+            contents: prompt,
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  mappings: {
+                    type: Type.ARRAY,
+                    description: "List of matched column pairs",
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        target: { type: Type.STRING, description: "The original unmatched target header" },
+                        golden: { type: Type.STRING, description: "The semantically matched golden header from the golden list, or empty string if no reasonable semantic match exists" }
+                      },
+                      required: ["target", "golden"]
+                    }
+                  }
+                },
+                required: ["mappings"]
+              }
+            }
+          });
+
+          const response = await Promise.race([apiCall, timeoutPromise]);
+          aiResult = parseJsonMappings(response?.text || "{}");
+        }
 
         if (aiResult.mappings && Array.isArray(aiResult.mappings)) {
           for (const item of aiResult.mappings) {
@@ -363,24 +515,42 @@ Rules:
 
       setColumnMappings(newMappings);
       setMappingSource(newSources);
-      showSuccess(`欄位自動語意分析完成 (Client AI)！已為 ${uploaded.length} 個欄位找到最佳對應。`);
+      showSuccess(`欄位自動語意分析完成 (${engineLabel})！已為 ${uploaded.length} 個欄位找到最佳對應。`);
       return true;
     } catch (clientAiErr) {
-      console.error("[Client AI Match] Client-side Gemini matching failed:", clientAiErr);
+      console.error(`[Client AI Match] Client-side ${engineLabel} matching failed:`, clientAiErr);
       return false;
     }
   };
 
   // Run Column Alignment Matching via Server-side API or Client similarity fallback
-  const runAlignmentMapping = async (uploaded: string[], golden: string[]) => {
+  const runAlignmentMapping = async (
+    uploaded: string[],
+    golden: string[],
+    engineOverride?: AiEngine
+  ) => {
+    const activeEngine = engineOverride ?? selectedEngine;
+    const engineLabel = getEngineLabel(activeEngine);
+
     setIsLoadingMapping(true);
     setErrorMsg(null);
+
+    // Local algorithm executes directly without remote AI API
+    if (activeEngine === "local") {
+      await runClientSideSemanticMapping(uploaded, golden, "local");
+      setIsLoadingMapping(false);
+      return;
+    }
 
     try {
       const response = await fetch("/api/match-columns", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ goldenColumns: golden, uploadedColumns: uploaded }),
+        body: JSON.stringify({
+          goldenColumns: golden,
+          uploadedColumns: uploaded,
+          engine: activeEngine,
+        }),
       });
 
       if (!response.ok) {
@@ -406,13 +576,14 @@ Rules:
       if (data.aiSuccess) {
         setColumnMappings(newMappings);
         setMappingSource(newSources);
-        showSuccess(`欄位自動分析完成！已為 ${uploaded.length} 個欄位找到最佳對應。`);
+        showSuccess(`欄位自動分析完成 (${engineLabel})！已為 ${uploaded.length} 個欄位找到最佳對應。`);
       } else {
-        console.warn("Server AI mapping was unsuccessful, trying client-side AI mapping fallback.");
-        const clientAiSuccess = await runClientSideSemanticMapping(uploaded, golden);
+        console.warn(`Server ${engineLabel} mapping was unsuccessful, trying client-side AI mapping fallback.`);
+        const clientAiSuccess = await runClientSideSemanticMapping(uploaded, golden, activeEngine);
         if (!clientAiSuccess) {
-          console.warn("Client-side AI mapping was also unsuccessful, popping local decision modal to user.");
+          console.warn(`Client-side ${engineLabel} mapping was also unsuccessful, popping local decision modal to user.`);
           // AI was unsuccessful/unavailable, but we might have exact matches. Store partials and ask.
+          setFailedEngine(activeEngine);
           setPendingUploaded(uploaded);
           setPendingGolden(golden);
           setPartialMappings(newMappings);
@@ -422,9 +593,9 @@ Rules:
       }
 
     } catch (apiErr) {
-      console.warn("Server API completely failed, trying client-side AI matching fallback first:", apiErr);
+      console.warn(`Server API failed for ${engineLabel}, trying client-side AI matching fallback first:`, apiErr);
       
-      const clientAiSuccess = await runClientSideSemanticMapping(uploaded, golden);
+      const clientAiSuccess = await runClientSideSemanticMapping(uploaded, golden, activeEngine);
       if (clientAiSuccess) {
         setIsLoadingMapping(false);
         return; // Client AI worked, no need for fuzzy Levenshtein modal
@@ -447,6 +618,7 @@ Rules:
         }
       }
 
+      setFailedEngine(activeEngine);
       setPendingUploaded(uploaded);
       setPendingGolden(golden);
       setPartialMappings(newMappings);
@@ -454,6 +626,224 @@ Rules:
       setShowFallbackModal(true);
     } finally {
       setIsLoadingMapping(false);
+    }
+  };
+
+  // Verify API key connection via client-side env var (for static hosting like GitHub Pages)
+  const verifyClientSideEngine = async (engine: AiEngine): Promise<EngineVerifyResult> => {
+    if (engine === "local") {
+      return {
+        engine: "local",
+        status: "local",
+        source: "local",
+        message: "本地模糊比對模式就緒（無需 API Key）",
+      };
+    }
+
+    const env = (import.meta as any).env || {};
+    const clientApiKey =
+      engine === "openai"
+        ? env.VITE_OPENAI_API_KEY
+        : engine === "claude"
+        ? env.VITE_ANTHROPIC_API_KEY
+        : env.VITE_GEMINI_API_KEY;
+
+    const varName =
+      engine === "openai"
+        ? "OPENAI_API_KEY / VITE_OPENAI_API_KEY"
+        : engine === "claude"
+        ? "ANTHROPIC_API_KEY / VITE_ANTHROPIC_API_KEY"
+        : "GEMINI_API_KEY / VITE_GEMINI_API_KEY";
+
+    if (!isValidClientKey(clientApiKey)) {
+      return {
+        engine,
+        status: "missing_key",
+        source: "browser",
+        message: `未設定 ${varName}，無法連接 ${getEngineLabel(engine)}`,
+      };
+    }
+
+    const timeoutMs = 8000;
+
+    try {
+      if (engine === "openai") {
+        const modelId = env.VITE_OPENAI_MODEL || "gpt-4o-mini";
+        const res = await fetch(`https://api.openai.com/v1/models/${encodeURIComponent(modelId)}`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${clientApiKey}` },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res.ok) {
+          return {
+            engine: "openai",
+            status: "connected",
+            source: "browser",
+            message: `已正確使用 VITE_OPENAI_API_KEY 連接 ChatGPT (${modelId})`,
+          };
+        }
+        return {
+          engine: "openai",
+          status: res.status === 401 || res.status === 403 ? "invalid_key" : "error",
+          source: "browser",
+          message:
+            res.status === 401 || res.status === 403
+              ? `VITE_OPENAI_API_KEY 無效或權限不足 (HTTP ${res.status})`
+              : `ChatGPT API 連線異常 (HTTP ${res.status})`,
+        };
+      }
+
+      if (engine === "claude") {
+        const res = await fetch("https://api.anthropic.com/v1/models?limit=1", {
+          method: "GET",
+          headers: {
+            "x-api-key": clientApiKey,
+            "anthropic-version": "2023-06-01",
+            "anthropic-dangerous-direct-browser-access": "true",
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res.ok) {
+          return {
+            engine: "claude",
+            status: "connected",
+            source: "browser",
+            message: "已正確使用 VITE_ANTHROPIC_API_KEY 連接 Claude",
+          };
+        }
+        return {
+          engine: "claude",
+          status: res.status === 401 || res.status === 403 ? "invalid_key" : "error",
+          source: "browser",
+          message:
+            res.status === 401 || res.status === 403
+              ? `VITE_ANTHROPIC_API_KEY 無效或權限不足 (HTTP ${res.status})`
+              : `Claude API 連線異常 (HTTP ${res.status})`,
+        };
+      }
+
+      // Gemini client-side check
+      const ai = new GoogleGenAI({
+        apiKey: clientApiKey,
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build",
+          },
+        },
+      });
+      await Promise.race([
+        ai.models.get({ model: "gemini-3.5-flash" }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("連線逾時")), timeoutMs)
+        ),
+      ]);
+      return {
+        engine: "gemini",
+        status: "connected",
+        source: "browser",
+        message: "已正確使用 VITE_GEMINI_API_KEY 連接 Gemini AI (gemini-3.5-flash)",
+      };
+    } catch (err: any) {
+      const msg = String(err?.message || err || "");
+      const isAuthErr = /401|403|api[ _-]?key|permission|unauthorized|invalid/i.test(msg);
+      return {
+        engine,
+        status: isAuthErr ? "invalid_key" : "error",
+        source: "browser",
+        message: isAuthErr
+          ? `${getEngineLabel(engine)} API Key 無效或權限不足`
+          : `${getEngineLabel(engine)} 連線驗證失敗：${msg || "無法連線"}`,
+      };
+    }
+  };
+
+  // Check API key & live connection status for the selected engine
+  const verifyEngineConnection = async (engine: AiEngine) => {
+    const seq = ++verifySeqRef.current;
+
+    if (engine === "local") {
+      setEngineStatus({
+        engine: "local",
+        status: "local",
+        source: "local",
+        message: "本地模糊比對模式就緒（無需 API Key）",
+      });
+      return;
+    }
+
+    setEngineStatus({
+      engine,
+      status: "checking",
+      message: `正在驗證 ${getEngineLabel(engine)} API Key 連線...`,
+    });
+
+    const env = (import.meta as any).env || {};
+    const hasClientKey = isValidClientKey(
+      engine === "openai"
+        ? env.VITE_OPENAI_API_KEY
+        : engine === "claude"
+        ? env.VITE_ANTHROPIC_API_KEY
+        : env.VITE_GEMINI_API_KEY
+    );
+
+    try {
+      const res = await fetch("/api/verify-engine", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ engine }),
+      });
+
+      const contentType = res.headers.get("content-type") || "";
+      if (res.ok && contentType.includes("application/json")) {
+        const data = (await res.json()) as {
+          ok: boolean;
+          engine: AiEngine;
+          status: EngineConnectionStatus;
+          source?: "server" | "browser" | "local";
+          message: string;
+        };
+
+        // If server has no key configured, check if a client-side VITE_* key is available
+        if (!data.ok && data.status === "missing_key" && hasClientKey) {
+          const clientResult = await verifyClientSideEngine(engine);
+          if (verifySeqRef.current === seq) {
+            setEngineStatus(clientResult);
+          }
+          return;
+        }
+
+        if (verifySeqRef.current === seq) {
+          setEngineStatus({
+            engine: data.engine || engine,
+            status: data.status,
+            source: data.source || "server",
+            message: data.message,
+          });
+        }
+        return;
+      }
+    } catch {
+      // Static deployment (e.g. GitHub Pages) has no /api server; fall through to client-side verification
+    }
+
+    const clientResult = await verifyClientSideEngine(engine);
+    if (verifySeqRef.current === seq) {
+      setEngineStatus(clientResult);
+    }
+  };
+
+  useEffect(() => {
+    verifyEngineConnection("gemini");
+  }, []);
+
+  // Switch AI engine from the UI Bar
+  const handleSelectEngine = (engine: AiEngine) => {
+    if (isLoadingMapping) return;
+    const prevEngine = selectedEngine;
+    setSelectedEngine(engine);
+    verifyEngineConnection(engine);
+    if (fileHeaders.length > 0 && engine !== prevEngine) {
+      runAlignmentMapping(fileHeaders, goldenHeaders, engine);
     }
   };
 
@@ -504,7 +894,7 @@ Rules:
   // Re-run matching if golden headers update
   const handleReMatch = () => {
     if (fileHeaders.length > 0) {
-      runAlignmentMapping(fileHeaders, goldenHeaders);
+      runAlignmentMapping(fileHeaders, goldenHeaders, selectedEngine);
     }
   };
 
@@ -875,6 +1265,139 @@ Rules:
           )}
         </AnimatePresence>
 
+        {/* AI Engine Selector Bar */}
+        <div
+          className="bg-white border border-slate-200 rounded-xl px-4 py-3 shadow-sm flex flex-col gap-3"
+          id="ai-engine-bar"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center shrink-0">
+                <Cpu className="w-4 h-4" />
+              </div>
+              <div>
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-700 block">
+                  AI 引擎選擇
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  預設使用 Gemini AI，可隨時切換並調用其他引擎進行欄位比對
+                </span>
+              </div>
+            </div>
+
+            <div
+              className="bg-slate-100 p-1 rounded-lg flex flex-wrap items-center gap-1"
+              role="radiogroup"
+              aria-label="選擇 AI 分析引擎"
+            >
+              {AI_ENGINES.map((engine) => {
+                const isSelected = selectedEngine === engine.id;
+                return (
+                  <button
+                    key={engine.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    disabled={isLoadingMapping}
+                    onClick={() => handleSelectEngine(engine.id)}
+                    id={`btn-engine-${engine.id}`}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                      isSelected
+                        ? "bg-white text-blue-700 shadow-sm ring-1 ring-slate-200"
+                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
+                    }`}
+                  >
+                    <span>{engine.label}</span>
+                    <span
+                      className={`text-[10px] px-1.5 py-0.2 rounded font-medium ${
+                        isSelected
+                          ? "bg-blue-50 text-blue-600"
+                          : "bg-slate-200/70 text-slate-500"
+                      }`}
+                    >
+                      {engine.tag}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* API Key Connection Verification Row */}
+          <div
+            id="ai-engine-connection-status"
+            className={`rounded-lg border px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs transition-colors ${
+              engineStatus.status === "connected"
+                ? "bg-emerald-50/70 border-emerald-200 text-emerald-800"
+                : engineStatus.status === "checking"
+                ? "bg-blue-50/70 border-blue-200 text-blue-700"
+                : engineStatus.status === "local"
+                ? "bg-slate-50 border-slate-200 text-slate-700"
+                : engineStatus.status === "missing_key"
+                ? "bg-amber-50/80 border-amber-200 text-amber-800"
+                : "bg-red-50/80 border-red-200 text-red-700"
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {engineStatus.status === "checking" && (
+                <RefreshCw className="w-4 h-4 text-blue-600 animate-spin shrink-0" />
+              )}
+              {engineStatus.status === "connected" && (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              )}
+              {engineStatus.status === "local" && (
+                <Database className="w-4 h-4 text-slate-500 shrink-0" />
+              )}
+              {engineStatus.status === "missing_key" && (
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              )}
+              {(engineStatus.status === "invalid_key" || engineStatus.status === "error") && (
+                <XCircle className="w-4 h-4 text-red-600 shrink-0" />
+              )}
+
+              <span className="font-semibold shrink-0">
+                {engineStatus.status === "checking"
+                  ? "驗證連線中"
+                  : engineStatus.status === "connected"
+                  ? "API Key 已連接"
+                  : engineStatus.status === "local"
+                  ? "離線模式"
+                  : engineStatus.status === "missing_key"
+                  ? "未連接（缺少 API Key）"
+                  : "連線失敗"}
+              </span>
+              <span className="text-slate-300 hidden sm:inline">|</span>
+              <span className="truncate font-medium" title={engineStatus.message}>
+                {engineStatus.message}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {engineStatus.source && engineStatus.status !== "checking" && (
+                <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-white/80 border border-black/10 text-slate-600">
+                  {engineStatus.source === "server"
+                    ? "Server Proxy"
+                    : engineStatus.source === "browser"
+                    ? "Browser Direct"
+                    : "Local"}
+                </span>
+              )}
+              {selectedEngine !== "local" && (
+                <button
+                  type="button"
+                  onClick={() => verifyEngineConnection(selectedEngine)}
+                  disabled={engineStatus.status === "checking"}
+                  id="btn-recheck-engine-connection"
+                  className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-white/90 hover:bg-white border border-black/10 text-slate-700 transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${engineStatus.status === "checking" ? "animate-spin" : ""}`} />
+                  重新檢查
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
         {/* Top Information Row */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
           {/* Active Upload summary card */}
@@ -1171,7 +1694,7 @@ Rules:
                     </h3>
                     {isLoadingMapping && (
                       <span className="text-xs text-blue-600 font-semibold flex items-center gap-1">
-                        <RefreshCw className="w-3 h-3 animate-spin" /> AI 分析中...
+                        <RefreshCw className="w-3 h-3 animate-spin" /> {getEngineLabel(selectedEngine)} 分析中...
                       </span>
                     )}
                   </div>
@@ -1437,10 +1960,10 @@ Rules:
                   </div>
                   <div>
                     <h3 className="text-base font-bold text-slate-900">
-                      AI 語意比對無法使用
+                      {getEngineLabel(failedEngine)} 語意比對無法使用
                     </h3>
                     <p className="text-xs text-amber-700 font-medium mt-1">
-                      (可能是 API 金鑰未設定或發生連線錯誤)
+                      (可能是對應的 API 金鑰未設定或發生連線錯誤)
                     </p>
                   </div>
                 </div>
@@ -1448,10 +1971,14 @@ Rules:
                 {/* Content */}
                 <div className="p-6 space-y-3">
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    系統目前無法連接至 AI 自動欄位對應服務。
+                    系統目前無法連接至 <b>{getEngineLabel(failedEngine)}</b> 欄位對應服務
+                    {AI_ENGINES.find(e => e.id === failedEngine)?.envHint
+                      ? `（需設定 ${AI_ENGINES.find(e => e.id === failedEngine)?.envHint}）`
+                      : ""}
+                    。您也可以在上方 AI 引擎列切換回其他引擎。
                   </p>
                   <p className="text-sm text-slate-700 font-semibold leading-relaxed">
-                    您是否要使用「本地模糊比對算法」來自動進行欄位對應？
+                    您是否要改用「本地模糊比對算法」來自動進行欄位對應？
                   </p>
                   <div className="text-xs text-slate-500 bg-slate-50 p-3.5 rounded-xl border border-slate-200 leading-relaxed">
                     💡 <b>本地算法說明：</b> 將根據字元相似度 (Levenshtein Distance) 自動比對。若選擇否，系統僅保留 100% 精確相符的欄位，其餘您可手動在下拉選單對應。
